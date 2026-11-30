@@ -40,13 +40,16 @@ class TracekitSession(HeldCalls):
     def __getattr__(self, name):
         return getattr(self._session, name)
 
-    async def call_tool(self, name, arguments=None, *a, **kw):
+    def _server_name(self):
         server = self._server or getattr(getattr(self._session, "server_info", None), "name", None)
         if not server:
             warnings.warn("MCP: the session doesn't name its server, so its calls are recorded as mcp:unknown/<tool>: "
                           "pass TracekitSession(..., server=<name>), or call tracekit.instrument() before the "
-                          "session's initialize() (mcp 1.x)", stacklevel=2)
-        tool, args, call_id = f"mcp:{_UNSAFE.sub('_', server or '') or 'unknown'}/{name}", arguments or {}, uuid.uuid4().hex
+                          "session's initialize() (mcp 1.x)", stacklevel=3)
+        return _UNSAFE.sub("_", server or "") or "unknown"
+
+    async def call_tool(self, name, arguments=None, *a, **kw):
+        tool, args, call_id = f"mcp:{self._server_name()}/{name}", arguments or {}, uuid.uuid4().hex
         why, d, args = await self._gate(call_id, tool, args)
         if why is not None:
             # isError: mcp 1.x's field name, and mcp 2.x's alias of is_error (1.x ignores is_error=)
@@ -64,4 +67,22 @@ class TracekitSession(HeldCalls):
         await self._complete(call_id, req, status="error" if failed else "ok",
                              result=result_field(d.get("send_result"),
                                                  out.model_dump(mode="json", by_alias=True, exclude_none=True)))
+        return out
+
+    async def read_resource(self, uri, *a, **kw):
+        tool, args, call_id = f"mcp:{self._server_name()}/read_resource", {"uri": str(uri)}, uuid.uuid4().hex
+        why, d, args = await self._gate(call_id, tool, args)
+        if why is not None:
+            raise PermissionError(BLOCKED + why)
+        if d is None:
+            return await self._session.read_resource(uri, *a, **kw)
+        req = {"tool_call_id": call_id, "decision_id": d["decision_id"],
+               "args_digest": event_hash({"tool": tool, "args": args})}
+        try:
+            out = await self._session.read_resource(args["uri"], *a, **kw)
+        except Exception as e:
+            await self._complete(call_id, req, status="error", error=f"{type(e).__name__}: {e}"[:4096])
+            raise
+        payload = out.model_dump(mode="json", by_alias=True, exclude_none=True) if hasattr(out, "model_dump") else out
+        await self._complete(call_id, req, status="ok", result=result_field(True, payload))
         return out
